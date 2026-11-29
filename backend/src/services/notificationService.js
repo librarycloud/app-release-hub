@@ -12,12 +12,16 @@ async function sendJsonPost(url, payload) {
   }
 }
 
-export async function sendWebhookNotification(appId, eventType, data) {
+export async function sendWebhookNotification(appId, eventType, data, options = {}) {
+  const { throwOnError = false, overrideUrl = "", overrideType = "" } = options;
   const app = getApp(appId);
-  if (!app || !app.webhook_url) return;
+  const url = String(overrideUrl || app?.webhook_url || "").trim();
+  if (!app || !url) {
+    if (throwOnError) throw new Error("尚未配置 Webhook URL");
+    return;
+  }
 
-  const url = app.webhook_url;
-  const type = app.webhook_type || "generic";
+  const type = overrideType || app.webhook_type || "generic";
   const appName = app.name || appId;
 
   try {
@@ -43,6 +47,7 @@ export async function sendWebhookNotification(appId, eventType, data) {
     }
   } catch (err) {
     console.warn("[notificationService] Webhook 通知发送失败 (%s): %s", appId, err.message);
+    if (throwOnError) throw err;
   }
 }
 

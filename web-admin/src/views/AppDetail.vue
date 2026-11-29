@@ -554,7 +554,7 @@
               </el-button>
             </div>
             <ul v-if="group.releaseNotes?.length" class="notes-list">
-              <li v-for="note in group.releaseNotes" :key="note">{{ note }}</li>
+              <li v-for="(note, idx) in group.releaseNotes" :key="idx">{{ note }}</li>
             </ul>
             <div v-else class="empty-notes">
               暂无更新说明，点击上方“编辑更新说明”添加
@@ -565,15 +565,20 @@
           <div class="patch-section sub-card">
             <div class="sub-card-header patch-header">
               <span class="sub-card-title">⚡ 增量差分补丁 (升级到此版本)</span>
-              <el-button
-                v-if="group.missingCount > 0"
-                size="small"
-                type="warning"
-                :loading="generatingAll[group.versionCode]"
-                @click="generateAll(group.versionCode)"
-              >
-                ⚡ 补齐全部 {{ group.missingCount }} 个缺失差分
-              </el-button>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <el-button size="small" plain @click="openUploadPatchDialog(group)">
+                  📤 上传补丁
+                </el-button>
+                <el-button
+                  v-if="group.missingCount > 0"
+                  size="small"
+                  type="warning"
+                  :loading="generatingAll[group.versionCode]"
+                  @click="generateAll(group.versionCode)"
+                >
+                  ⚡ 补齐全部 {{ group.missingCount }} 个缺失差分
+                </el-button>
+              </div>
             </div>
 
             <div class="table-responsive">
@@ -965,10 +970,9 @@
         </el-button>
       </template>
     </el-dialog>
-  </div>
 
     <!-- Upload Patch Dialog -->
-    <el-dialog v-model="uploadPatchVisible" title="手动上传差分包" width="500px">
+    <el-dialog v-model="uploadPatchVisible" title="手动上传差分包" :width="isMobile ? '92%' : '500px'">
       <el-form :model="uploadPatchForm" label-width="120px" ref="uploadPatchFormRef">
         <el-form-item label="目标版本" prop="targetVersionCode">
           <el-input v-model="uploadPatchForm.targetVersionCode" disabled />
@@ -978,6 +982,7 @@
         </el-form-item>
         <el-form-item label="补丁文件" prop="file" :rules="[{required: true, message: '请选择 .patch 文件'}]">
           <el-upload
+            ref="patchUploadRef"
             class="upload-demo"
             action=""
             :auto-upload="false"
@@ -999,7 +1004,7 @@
     </el-dialog>
 
     <!-- GitHub Release Preview Dialog -->
-    <el-dialog v-model="showPreviewDialog" title="🔍 GitHub Release 资产匹配预览" width="620px">
+    <el-dialog v-model="showPreviewDialog" title="🔍 GitHub Release 资产匹配预览" :width="isMobile ? '94%' : '620px'">
       <div v-loading="previewLoading" style="min-height: 160px;">
         <div v-if="previewError" style="padding: 12px 0;">
           <el-alert :title="previewError" type="error" show-icon :closable="false" />
@@ -1064,6 +1069,7 @@
         </el-button>
       </template>
     </el-dialog>
+  </div>
 </template>
 
 <script setup>
@@ -1279,6 +1285,7 @@ const savingNotes = ref(false);
 
 const showEditDialog = ref(false);
 const savingApp = ref(false);
+const testingWebhook = ref(false);
 const editForm = ref({
   name: "",
   platform: "android",
@@ -1287,11 +1294,25 @@ const editForm = ref({
   assetPattern: "",
   patchReadinessPolicy: "hide_download_link",
   autoSync: false,
+  autoSyncIntervalMinutes: 60,
+  intervalPreset: 60,
+  customIntervalMinutes: null,
   isPrivate: false,
   clientToken: "",
   maxRetainedVersions: 0,
   webhookUrl: "",
   webhookType: "generic",
+});
+
+// Upload patch dialog
+const uploadPatchVisible = ref(false);
+const uploadPatchFormRef = ref(null);
+const patchUploadRef = ref(null);
+const uploadingPatch = ref(false);
+const uploadPatchForm = ref({
+  targetVersionCode: "",
+  fromVersionCode: "",
+  file: null,
 });
 
 // Sync history dialog
@@ -1756,6 +1777,78 @@ async function submitManualVersion() {
   }
 }
 
+async function doTestWebhook() {
+  if (!editForm.value.webhookUrl) {
+    return ElMessage.warning("请先填写 Webhook URL");
+  }
+  testingWebhook.value = true;
+  try {
+    const res = await testWebhook(appId, {
+      webhookUrl: editForm.value.webhookUrl,
+      webhookType: editForm.value.webhookType,
+    });
+    ElMessage.success(res.message || "测试 Webhook 消息已发送");
+  } catch (err) {
+    ElMessage.error(err?.message || "Webhook 测试发送失败");
+  } finally {
+    testingWebhook.value = false;
+  }
+}
+
+function openUploadPatchDialog(group) {
+  uploadPatchForm.value = {
+    targetVersionCode: String(group.versionCode),
+    fromVersionCode: "",
+    file: null,
+  };
+  if (patchUploadRef.value) {
+    patchUploadRef.value.clearFiles();
+  }
+  uploadPatchVisible.value = true;
+}
+
+function onPatchFileChange(uploadFile) {
+  uploadPatchForm.value.file = uploadFile.raw;
+}
+
+function onPatchFileRemove() {
+  uploadPatchForm.value.file = null;
+}
+
+async function submitUploadPatch() {
+  if (uploadPatchFormRef.value) {
+    try {
+      await uploadPatchFormRef.value.validate();
+    } catch {
+      return;
+    }
+  }
+  const fromCode = Number(uploadPatchForm.value.fromVersionCode);
+  const targetCode = Number(uploadPatchForm.value.targetVersionCode);
+  if (!Number.isInteger(fromCode) || fromCode < 1 || fromCode >= targetCode) {
+    return ElMessage.warning("前置版本必须是小于目标版本的正整数");
+  }
+  if (!uploadPatchForm.value.file) {
+    return ElMessage.warning("请选择 .patch 文件");
+  }
+
+  uploadingPatch.value = true;
+  try {
+    const fd = new FormData();
+    fd.append("fromVersionCode", String(fromCode));
+    fd.append("targetVersionCode", String(targetCode));
+    fd.append("file", uploadPatchForm.value.file);
+    await uploadPatch(appId, fd);
+    ElMessage.success(`补丁 v${fromCode} → v${targetCode} 上传成功`);
+    uploadPatchVisible.value = false;
+    await load();
+  } catch (err) {
+    ElMessage.error(err?.message || "补丁上传失败");
+  } finally {
+    uploadingPatch.value = false;
+  }
+}
+
 function copyLink(url) {
   const full = url.startsWith("http") ? url : `${location.origin}${url}`;
   navigator.clipboard.writeText(full);
@@ -1772,6 +1865,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener("resize", handleResize);
+  if (scrollTimer) clearTimeout(scrollTimer);
+  if (secondaryScrollTimer) clearTimeout(secondaryScrollTimer);
 });
 </script>
 

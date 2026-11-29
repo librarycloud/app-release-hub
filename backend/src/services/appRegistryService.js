@@ -1,4 +1,5 @@
 import { listApps, getApp, insertApp, updateApp, deleteApp } from "./storageAdapter.js";
+import { deleteAppFiles } from "./storageProvider.js";
 
 export function getAllApps() {
   return listApps().map(formatApp);
@@ -95,9 +96,10 @@ export function updateAppConfig(appId, fields) {
   return getAppById(appId);
 }
 
-export function removeApp(appId) {
+export async function removeApp(appId) {
   if (!getApp(appId)) throw new Error(`App "${appId}" 不存在`);
   deleteApp(appId);
+  await deleteAppFiles(appId);
 }
 
 function formatApp(row) {

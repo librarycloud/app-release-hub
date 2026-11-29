@@ -122,8 +122,21 @@ export function deleteApp(appId) {
 
 // ─── Versions ────────────────────────────────────────────────────────────────
 
-export function getLatestVersion(appId) {
-  return db.prepare("SELECT * FROM versions WHERE app_id = ? AND is_latest = 1").get(appId) || null;
+export function getLatestVersion(appId, channel = null) {
+  if (channel) {
+    return (
+      db
+        .prepare("SELECT * FROM versions WHERE app_id = ? AND is_latest = 1 AND channel = ? ORDER BY version_code DESC LIMIT 1")
+        .get(appId, channel) || null
+    );
+  }
+  return (
+    db
+      .prepare(
+        "SELECT * FROM versions WHERE app_id = ? AND is_latest = 1 ORDER BY CASE WHEN channel = 'stable' THEN 0 ELSE 1 END, version_code DESC LIMIT 1"
+      )
+      .get(appId) || null
+  );
 }
 
 export function getVersionHistory(appId) {
@@ -209,7 +222,8 @@ export function updateVersion(appId, versionCode, fields) {
       if (k === "force_update") {
         values.push(v ? 1 : 0);
       } else if (k === "rollout_percentage") {
-        values.push(Math.max(1, Math.min(100, Number(v) || 100)));
+        const num = Number(v);
+        values.push(Number.isFinite(num) ? Math.max(0, Math.min(100, num)) : 100);
       } else {
         values.push(v);
       }
@@ -236,10 +250,13 @@ export function deleteVersionRecord(appId, versionCode) {
     // Delete the version row
     db.prepare("DELETE FROM versions WHERE app_id = ? AND version_code = ?").run(appId, vCode);
 
-    // If this version was latest, set new latest to highest remaining version
+    // If this version was latest, set new latest to highest remaining version in the same channel
     let newLatest = null;
     if (ver.is_latest === 1) {
-      const remaining = db.prepare("SELECT * FROM versions WHERE app_id = ? ORDER BY version_code DESC LIMIT 1").get(appId);
+      const ch = ver.channel || "stable";
+      const remaining = db
+        .prepare("SELECT * FROM versions WHERE app_id = ? AND channel = ? ORDER BY version_code DESC LIMIT 1")
+        .get(appId, ch);
       if (remaining) {
         db.prepare("UPDATE versions SET is_latest = 1 WHERE app_id = ? AND version_code = ?").run(appId, remaining.version_code);
         newLatest = remaining;
@@ -252,7 +269,15 @@ export function deleteVersionRecord(appId, versionCode) {
   return runTx();
 }
 
-export function hasForceUpdateBetween(appId, fromVersionCode, toVersionCode) {
+export function hasForceUpdateBetween(appId, fromVersionCode, toVersionCode, channel = null) {
+  if (channel) {
+    const row = db.prepare(`
+      SELECT 1 FROM versions 
+      WHERE app_id = ? AND channel = ? AND version_code > ? AND version_code <= ? AND force_update = 1 
+      LIMIT 1
+    `).get(appId, channel, Number(fromVersionCode), Number(toVersionCode));
+    return Boolean(row);
+  }
   const row = db.prepare(`
     SELECT 1 FROM versions 
     WHERE app_id = ? AND version_code > ? AND version_code <= ? AND force_update = 1 
@@ -261,7 +286,14 @@ export function hasForceUpdateBetween(appId, fromVersionCode, toVersionCode) {
   return Boolean(row);
 }
 
-export function getVersionsBetween(appId, fromVersionCode, toVersionCode) {
+export function getVersionsBetween(appId, fromVersionCode, toVersionCode, channel = null) {
+  if (channel) {
+    return db.prepare(`
+      SELECT * FROM versions 
+      WHERE app_id = ? AND channel = ? AND version_code > ? AND version_code <= ?
+      ORDER BY version_code DESC
+    `).all(appId, channel, Number(fromVersionCode), Number(toVersionCode));
+  }
   return db.prepare(`
     SELECT * FROM versions 
     WHERE app_id = ? AND version_code > ? AND version_code <= ?
@@ -577,8 +609,9 @@ export function rollbackVersionToLatest(appId, targetVersionCode) {
   const targetVer = getVersion(appId, vCode);
   if (!targetVer) throw new Error(`目标版本 ${vCode} 不存在`);
 
+  const ch = targetVer.channel || "stable";
   const runTx = db.transaction(() => {
-    db.prepare("UPDATE versions SET is_latest = 0 WHERE app_id = ?").run(appId);
+    db.prepare("UPDATE versions SET is_latest = 0 WHERE app_id = ? AND channel = ?").run(appId, ch);
     db.prepare("UPDATE versions SET is_latest = 1 WHERE app_id = ? AND version_code = ?").run(appId, vCode);
   });
   runTx();

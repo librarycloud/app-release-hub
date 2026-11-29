@@ -80,7 +80,9 @@
           <div class="stat-icon-wrap cyan">⚡</div>
           <div class="stat-info">
             <div class="stat-label">bsdiff 差分引擎</div>
-            <div class="stat-value text-success">已启用</div>
+            <div class="stat-value" :class="globalStats.bsdiffAvailable === false ? 'text-warning' : 'text-success'">
+              {{ globalStats.bsdiffAvailable === false ? '未安装' : '已启用' }}
+            </div>
           </div>
         </div>
       </section>
@@ -740,6 +742,11 @@ onUnmounted(() => {
 
 .text-success {
   color: #10b981 !important;
+  font-size: 16px;
+}
+
+.text-warning {
+  color: #f59e0b !important;
   font-size: 16px;
 }
 

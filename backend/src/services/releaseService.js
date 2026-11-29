@@ -20,7 +20,7 @@ import {
 import { checkBsdiffAvailable, computeFileSha256, generatePatch } from "./patchService.js";
 import { getFileExt, findMetadataAsset, findBinaryAsset, parseVersionCodeFromTag } from "./assetResolver.js";
 import { cleanGithubRepo } from "./appRegistryService.js";
-import { saveFile, deleteFile, ensureLocalFilePath, getFileMeta } from "./storageProvider.js";
+import { saveFile, deleteFile, ensureLocalFilePath, getFileMeta, copyWithinStorage } from "./storageProvider.js";
 import { sendWebhookNotification } from "./notificationService.js";
 import {
   getSafeAppDir,
@@ -164,7 +164,7 @@ export async function generateAllMissingPatchesForVersion(appId, targetVersionCo
     const oldCode = Number(prev.version_code);
     try {
       const res = await generatePatchBetweenVersions(appId, oldCode, targetCode);
-      generated.push(res);
+      if (res) generated.push(res);
     } catch (err) {
       errors.push({ fromVersionCode: oldCode, error: err.message });
     }
@@ -206,7 +206,11 @@ async function pruneOldVersions(appId) {
   const history = getVersionHistory(appId);
   if (history.length <= app.max_retained_versions) return;
 
-  const toDelete = history.slice(app.max_retained_versions);
+  // Never delete currently active is_latest versions (e.g. after rollback to an older version)
+  const latestCodes = new Set(history.filter((v) => v.is_latest === 1).map((v) => v.version_code));
+  const nonLatest = history.filter((v) => !latestCodes.has(v.version_code));
+  const retainNonLatestCount = Math.max(0, app.max_retained_versions - latestCodes.size);
+  const toDelete = nonLatest.slice(retainNonLatestCount);
   for (const v of toDelete) {
     await deleteReleaseVersion(appId, v.version_code);
   }
@@ -307,13 +311,15 @@ async function _doSyncLatestRelease(appId, { githubRepo, githubApiUrl = "https:/
   const versionName = String(metadata.versionName || "").trim();
   if (!Number.isInteger(versionCode) || versionCode < 1 || !versionName) throw new Error("Release 元数据无效 (versionCode / versionName)");
 
-  const existingLatest = getLatestVersion(safeAppId);
+  const channel = metadata.channel || "stable";
+  const existingLatest = getLatestVersion(safeAppId, channel);
   if (existingLatest && Number(existingLatest.version_code) === versionCode) {
     const fn = sanitizeFilename(path.basename(existingLatest.file_url || ""));
     if (fn) {
       const m = await getFileMeta(safeAppId, "releases", fn);
       if (m.exists && m.size > 0) {
-        return { versionCode, versionName, releaseUrl: release.html_url, patchesGenerated: [], alreadyLatest: true, size: m.size, releaseNotes: metadata.releaseNotes };
+        const bsdiffAvailable = await checkBsdiffAvailable();
+        return { versionCode, versionName, releaseUrl: release.html_url, patchesGenerated: [], bsdiffAvailable, alreadyLatest: true, size: m.size, releaseNotes: metadata.releaseNotes };
       }
     }
   }
@@ -347,8 +353,8 @@ async function _doSyncLatestRelease(appId, { githubRepo, githubApiUrl = "https:/
       releaseNotes = String(release.body).split("\n").map((l) => l.trim()).filter((l) => /^[-*]\s+/.test(l)).map((l) => l.replace(/^[-*]\s+/, "").trim()).filter(Boolean);
     }
 
-    const channel = metadata.channel || "stable";
-    const rolloutPercentage = metadata.rolloutPercentage !== undefined ? Number(metadata.rolloutPercentage) : 100;
+    const rawRollout = metadata.rolloutPercentage !== undefined ? Number(metadata.rolloutPercentage) : 100;
+    const rolloutPercentage = Number.isFinite(rawRollout) ? Math.max(0, Math.min(100, rawRollout)) : 100;
 
     upsertVersion(safeAppId, {
       versionCode, versionName, minVersionCode: Number.isInteger(Number(metadata.minVersionCode)) ? Number(metadata.minVersionCode) : 1,
@@ -365,7 +371,7 @@ async function _doSyncLatestRelease(appId, { githubRepo, githubApiUrl = "https:/
       for (const prev of history) {
         try {
           const res = await generatePatchBetweenVersions(safeAppId, prev.version_code, versionCode);
-          patchesGenerated.push(res);
+          if (res) patchesGenerated.push(res);
         } catch (err) {
           console.warn(`[releaseService] 差分生成失败:`, err.message);
         }
@@ -402,18 +408,18 @@ export async function deleteReleaseVersion(appId, versionCode) {
 
   const remainingCount = db.prepare("SELECT COUNT(*) as cnt FROM versions WHERE app_id = ?").get(safeAppId)?.cnt || 0;
   const ext = getFileExt(appRow.platform);
-  const legacyFile = getSafeFilePath(safeAppId, "releases", sanitizeFilename(`latest.${ext}`));
+  const legacyFileName = sanitizeFilename(`latest.${ext}`);
   if (remainingCount === 0) {
-    await rm(legacyFile, { force: true }).catch(() => {});
+    await deleteFile(safeAppId, "releases", legacyFileName);
   } else if (result?.newLatest) {
     const newLatestCode = Number(result.newLatest.version_code);
     const newVer = getVersion(safeAppId, newLatestCode);
     if (newVer?.file_url) {
-      const newLatestFile = getSafeFilePath(safeAppId, "releases", sanitizeFilename(path.basename(newVer.file_url)));
+      const newFn = sanitizeFilename(path.basename(newVer.file_url));
       try {
-        await copyFile(newLatestFile, legacyFile);
+        await copyWithinStorage(safeAppId, "releases", newFn, legacyFileName);
       } catch (err) {
-        console.warn(`[releaseService] 更新 latest.${ext} 失败:`, err.message);
+        console.warn(`[releaseService] 更新 ${legacyFileName} 失败:`, err.message);
       }
     }
   }
@@ -425,34 +431,48 @@ export async function refreshAppLatestVersion(appId) {
   const safeAppId = sanitizeAppId(appId);
   const appRow = getApp(safeAppId);
   const ext = getFileExt(appRow?.platform);
-  const legacyFile = getSafeFilePath(safeAppId, "releases", sanitizeFilename(`latest.${ext}`));
+  const legacyFileName = sanitizeFilename(`latest.${ext}`);
   const history = getVersionHistory(safeAppId);
 
   if (history.length === 0) {
     db.prepare("UPDATE versions SET is_latest = 0 WHERE app_id = ?").run(safeAppId);
-    await rm(legacyFile, { force: true }).catch(() => {});
+    await deleteFile(safeAppId, "releases", legacyFileName);
     return null;
   }
-  const maxCode = Number(history[0].version_code);
+
+  // Pick highest version_code per channel so multi-channel is_latest flags remain isolated
+  const latestByChannel = new Map();
+  for (const row of history) {
+    const ch = row.channel || "stable";
+    if (!latestByChannel.has(ch)) {
+      latestByChannel.set(ch, Number(row.version_code));
+    }
+  }
+
+  const latestCodes = Array.from(latestByChannel.values());
   db.transaction(() => {
     db.prepare("UPDATE versions SET is_latest = 0 WHERE app_id = ?").run(safeAppId);
-    db.prepare("UPDATE versions SET is_latest = 1 WHERE app_id = ? AND version_code = ?").run(safeAppId, maxCode);
+    const markStmt = db.prepare("UPDATE versions SET is_latest = 1 WHERE app_id = ? AND version_code = ?");
+    for (const code of latestCodes) {
+      markStmt.run(safeAppId, code);
+    }
   })();
 
-  const maxVer = getVersion(safeAppId, maxCode);
+  const primaryCode = latestByChannel.get("stable") ?? Number(history[0].version_code);
+  const maxVer = getVersion(safeAppId, primaryCode);
   if (maxVer?.file_url) {
-    const maxFile = getSafeFilePath(safeAppId, "releases", sanitizeFilename(path.basename(maxVer.file_url)));
+    const maxFn = sanitizeFilename(path.basename(maxVer.file_url));
     const actualExt = path.extname(maxVer.file_url).replace(/^\./, "").toLowerCase() || ext;
-    const actualLegacyFile = getSafeFilePath(safeAppId, "releases", sanitizeFilename(`latest.${actualExt}`));
+    const actualLegacyName = sanitizeFilename(`latest.${actualExt}`);
     try {
-      await copyFile(maxFile, actualLegacyFile);
+      await copyWithinStorage(safeAppId, "releases", maxFn, actualLegacyName);
       if (actualExt !== ext) {
-        await copyFile(maxFile, legacyFile).catch(() => {});
+        await copyWithinStorage(safeAppId, "releases", maxFn, legacyFileName).catch(() => {});
       }
     } catch {}
   }
 
-  return maxCode;
+  return primaryCode;
 }
 
 export async function syncHistoricalReleases(appId, { limit = 50, autoGeneratePatches = false } = {}) {
@@ -570,16 +590,11 @@ export async function syncHistoricalReleases(appId, { limit = 50, autoGeneratePa
 
       const ext = path.extname(fileAsset.name).replace(/^\./, "").toLowerCase() || defaultExt;
       const releaseFileName = sanitizeFilename(`release-v${versionCode}.${ext}`);
-      const versionedFile = getSafeFilePath(safeAppId, "releases", releaseFileName);
       const existing = getVersion(safeAppId, versionCode);
 
       if (existing) {
-        let fileExists = false;
-        try {
-          const s = await stat(versionedFile);
-          fileExists = s.isFile() && s.size > 0;
-        } catch {}
-        if (fileExists) {
+        const meta = await getFileMeta(safeAppId, "releases", releaseFileName);
+        if (meta.exists && meta.size > 0) {
           skippedVersions.push({ versionCode, versionName, tag: release.tag_name, reason: "已存在且文件完整" });
           continue;
         }
@@ -590,16 +605,17 @@ export async function syncHistoricalReleases(appId, { limit = 50, autoGeneratePa
       await mkdir(tmpDir, { recursive: true });
       const tempFileName = sanitizeFilename(`.release-${versionCode}-${randSuffix}.tmp`);
       const tempFile = getSafeFilePath(safeAppId, "tmp", tempFileName);
+      let sha256 = "";
+      let size = 0;
       try {
         await downloadWithTimeout(fileAsset.browser_download_url, { headers }, tempFile, fileTimeoutMs);
+        const tempStat = await stat(tempFile);
+        size = tempStat.size || 0;
+        sha256 = await computeFileSha256(tempFile).catch(() => "");
         await saveFile(safeAppId, "releases", releaseFileName, tempFile);
       } finally {
         await rm(tempFile, { force: true }).catch(() => {});
       }
-
-      const sha256 = await computeFileSha256(versionedFile).catch(() => "");
-      let size = 0;
-      try { size = (await stat(versionedFile)).size; } catch {}
 
       let changelogUrl = String(metadata.changelogUrl || "").trim();
       const bodyMatch = String(release.body || "").match(/(https:\/\/github\.com\/[^\s\)>]+compare[^\s\)>]+)/i);
@@ -663,6 +679,13 @@ export async function syncHistoricalReleases(appId, { limit = 50, autoGeneratePa
   };
 }
 
+function parseBooleanField(val) {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "number") return val !== 0;
+  const s = String(val ?? "").trim().toLowerCase();
+  return s === "true" || s === "1" || s === "yes" || s === "on";
+}
+
 export async function createManualVersion(appId, {
   versionCode, versionName, releaseNotes, publishedAt, minVersionCode, forceUpdate, changelogUrl, fileUrl, sha256, size, rolloutPercentage, channel
 }, fileInfo = null) {
@@ -683,11 +706,12 @@ export async function createManualVersion(appId, {
   let finalFileUrl = String(fileUrl || "").trim();
   let finalSha256 = String(sha256 || "").trim();
   let finalSize = Number(size) || 0;
+  const defaultExt = getFileExt(appRow.platform);
 
   if (fileInfo && fileInfo.filePath) {
     const safeFilePath = assertSafeLocalPath(fileInfo.filePath);
-    const originalFn = sanitizeFilename(fileInfo.originalFilename || "app.apk");
-    const ext = path.extname(originalFn).replace(/^\./, "").toLowerCase() || "apk";
+    const originalFn = sanitizeFilename(fileInfo.originalFilename || `app.${defaultExt}`);
+    const ext = path.extname(originalFn).replace(/^\./, "").toLowerCase() || defaultExt;
     const releaseFileName = sanitizeFilename(`release-v${vCode}.${ext}`);
     finalSha256 = await computeFileSha256(safeFilePath);
     finalSize = (await stat(safeFilePath)).size || 0;
@@ -696,22 +720,33 @@ export async function createManualVersion(appId, {
     finalFileUrl = `/api/apps/${safeAppId}/releases/${releaseFileName}`;
   }
 
+  const parsedNotes = Array.isArray(releaseNotes)
+    ? releaseNotes.map(String).map((s) => s.trim()).filter(Boolean)
+    : String(releaseNotes || "")
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+  const rawRollout = rolloutPercentage !== undefined && rolloutPercentage !== "" ? Number(rolloutPercentage) : 100;
+  const parsedRollout = Number.isFinite(rawRollout) ? Math.max(0, Math.min(100, rawRollout)) : 100;
+  const parsedForceUpdate = parseBooleanField(forceUpdate);
+
   upsertVersion(safeAppId, {
-    versionCode: vCode, versionName, minVersionCode: Number(minVersionCode) || 1, forceUpdate: Boolean(forceUpdate),
-    releaseNotes: Array.isArray(releaseNotes) ? releaseNotes : String(releaseNotes||"").split("\n"),
+    versionCode: vCode, versionName: vName, minVersionCode: Number(minVersionCode) || 1, forceUpdate: parsedForceUpdate,
+    releaseNotes: parsedNotes,
     changelogUrl, publishedAt: String(publishedAt || new Date().toISOString().slice(0, 10)),
     fileUrl: finalFileUrl, sha256: finalSha256, size: finalSize, isLatest: false,
-    channel: channel || "stable", rolloutPercentage: Number(rolloutPercentage) || 100
+    channel: channel || "stable", rolloutPercentage: parsedRollout
   });
 
-  const latestCode = await refreshAppLatestVersion(safeAppId);
+  await refreshAppLatestVersion(safeAppId);
   
   await sendWebhookNotification(safeAppId, "release_synced", {
-    versionName, versionCode, patchesCount: 0, errorCount: 0, size: finalSize, releaseNotes: releaseNotes, isManual: true
+    versionName: vName, versionCode: vCode, patchesCount: 0, errorCount: 0, size: finalSize, releaseNotes: parsedNotes, isManual: true
   });
   await pruneOldVersions(safeAppId).catch(console.error);
 
-  return { ...formatVersion(getVersion(safeAppId, vCode)), isLatest: latestCode === vCode };
+  return formatVersion(getVersion(safeAppId, vCode));
 }
 
 export async function previewLatestRelease(appId) {
@@ -794,13 +829,13 @@ export async function rollbackToVersion(appId, targetVersionCode) {
 
   // Refresh legacy file latest.{ext}
   const ext = getFileExt(appRow.platform);
-  const legacyFile = getSafeFilePath(safeAppId, "releases", sanitizeFilename(`latest.${ext}`));
+  const legacyFileName = sanitizeFilename(`latest.${ext}`);
   if (targetVer.file_url) {
-    const targetFile = getSafeFilePath(safeAppId, "releases", sanitizeFilename(path.basename(targetVer.file_url)));
+    const targetFn = sanitizeFilename(path.basename(targetVer.file_url));
     try {
-      await copyFile(targetFile, legacyFile);
+      await copyWithinStorage(safeAppId, "releases", targetFn, legacyFileName);
     } catch (err) {
-      console.warn(`[releaseService] 更新 latest.${ext} 失败:`, err.message);
+      console.warn(`[releaseService] 更新 ${legacyFileName} 失败:`, err.message);
     }
   }
 

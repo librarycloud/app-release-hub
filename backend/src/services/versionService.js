@@ -23,6 +23,10 @@ function formatVersionTag(versionName, versionCode) {
   return /^v/i.test(name) ? name : `v${name}`;
 }
 
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /**
  * Format a list of version objects into grouped cumulative release notes (Style B)
  * Example output:
@@ -45,7 +49,7 @@ function buildGroupedCumulativeNotes(versionList) {
     for (const raw of rawNotes) {
       let clean = String(raw).trim().replace(/^[-*•]\s*/, "");
       if (!clean) continue;
-      const tagPattern = new RegExp(`^(\\[|【)?${tag}(\\]|】|:|：|\\s)\\s*`, "i");
+      const tagPattern = new RegExp(`^(\\[|【)?${escapeRegExp(tag)}(\\]|】|:|：|\\s)\\s*`, "i");
       clean = clean.replace(tagPattern, "");
       if (clean) {
         validNotes.push(clean);
@@ -120,9 +124,11 @@ export async function getVersionForClient(appId, { currentVersionCode, policy, c
   const effectivePolicy = validPolicies.includes(policy) ? policy : configuredPolicy;
 
   const latest = parseVersion(latestRow);
-  const clientCode = Number.isInteger(Number(currentVersionCode)) ? Number(currentVersionCode) : null;
+  const rawCode = currentVersionCode === undefined || currentVersionCode === null ? "" : String(currentVersionCode).trim();
+  const parsedCode = rawCode !== "" ? Number(rawCode) : NaN;
+  const clientCode = Number.isInteger(parsedCode) && parsedCode >= 0 ? parsedCode : null;
   const hasUpdate = clientCode !== null ? latest.versionCode > clientCode : true;
-  const hasIntermediateForce = clientCode !== null && hasForceUpdateBetween(appId, clientCode, latest.versionCode);
+  const hasIntermediateForce = clientCode !== null && hasForceUpdateBetween(appId, clientCode, latest.versionCode, latest.channel);
   const forceUpdate = Boolean(latest.forceUpdate || (clientCode !== null && clientCode < latest.minVersionCode) || hasIntermediateForce);
 
   let releaseNotes = latest.releaseNotes;
@@ -135,7 +141,7 @@ export async function getVersionForClient(appId, { currentVersionCode, policy, c
   ];
 
   if (clientCode !== null && hasUpdate) {
-    const versionsBetween = getVersionsBetween(appId, clientCode, latest.versionCode);
+    const versionsBetween = getVersionsBetween(appId, clientCode, latest.versionCode, latest.channel);
     if (versionsBetween.length > 1) {
       const parsedBetween = versionsBetween.map(parseVersion);
       const detailedHistory = [];
@@ -382,7 +388,10 @@ export async function updateVersionConfig(appId, versionCode, { forceUpdate, min
     fields.version_name = name;
   }
   if (channel !== undefined) fields.channel = String(channel);
-  if (rolloutPercentage !== undefined) fields.rollout_percentage = Math.max(1, Math.min(100, Number(rolloutPercentage) || 100));
+  if (rolloutPercentage !== undefined) {
+    const num = Number(rolloutPercentage);
+    fields.rollout_percentage = Number.isFinite(num) ? Math.max(0, Math.min(100, num)) : 100;
+  }
 
   const updated = updateVersion(appId, vCode, fields);
   return parseVersion(updated);

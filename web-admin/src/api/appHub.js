@@ -53,7 +53,7 @@ export const generateAllPatches = (appId, data) => http.post(`/admin/apps/${appI
 export const uploadPatch = (appId, data) => http.post(`/admin/apps/${appId}/patches/upload`, data, { headers: { "Content-Type": "multipart/form-data" } });
 
 // ─── Webhooks ────────────────────────────────────────────────────────────────
-export const testWebhook = (appId) => http.post(`/admin/apps/${appId}/webhook/test`);
+export const testWebhook = (appId, data = {}) => http.post(`/admin/apps/${appId}/webhook/test`, data);
 
 // ─── Stats ───────────────────────────────────────────────────────────────────
 export const getGlobalStats = () => http.get("/admin/stats/overview");

@@ -8,6 +8,9 @@ import {
   GetObjectCommand,
   DeleteObjectCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
+  DeleteObjectsCommand,
+  CopyObjectCommand,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { config } from "../config.js";
@@ -193,6 +196,72 @@ export async function ensureLocalFilePath(appId, subDir, filenameOrKey) {
     return { path: tmpPath, isTemp: true };
   } else {
     const targetPath = getSafeFilePath(safeAppId, safeSubDir, safeFn);
+    try {
+      const s = await stat(targetPath);
+      if (!s.isFile()) throw new Error("not a file");
+    } catch {
+      throw new Error(`本地文件不存在: ${safeSubDir}/${safeFn}`);
+    }
     return { path: targetPath, isTemp: false };
+  }
+}
+
+/**
+ * Copy a file within the same app subdirectory in either local or S3 storage.
+ */
+export async function copyWithinStorage(appId, subDir, srcFilename, destFilename) {
+  const safeAppId = sanitizeAppId(appId);
+  const safeSubDir = sanitizeSubDir(subDir);
+  const safeSrc = sanitizeFilename(srcFilename);
+  const safeDest = sanitizeFilename(destFilename);
+
+  if (config.storageType === "s3") {
+    const srcKey = `apps/${safeAppId}/${safeSubDir}/${safeSrc}`;
+    const destKey = `apps/${safeAppId}/${safeSubDir}/${safeDest}`;
+    await s3Client.send(
+      new CopyObjectCommand({
+        Bucket: config.s3.bucket,
+        CopySource: `${config.s3.bucket}/${encodeURIComponent(srcKey).replace(/%2F/g, "/")}`,
+        Key: destKey,
+      })
+    );
+  } else {
+    const srcPath = getSafeFilePath(safeAppId, safeSubDir, safeSrc);
+    const destPath = getSafeFilePath(safeAppId, safeSubDir, safeDest);
+    await mkdir(path.dirname(destPath), { recursive: true });
+    await copyFile(srcPath, destPath);
+  }
+}
+
+/**
+ * Delete all stored files for an app (local directory or S3 prefix).
+ */
+export async function deleteAppFiles(appId) {
+  const safeAppId = sanitizeAppId(appId);
+  if (config.storageType === "s3") {
+    const prefix = `apps/${safeAppId}/`;
+    let continuationToken;
+    do {
+      const listed = await s3Client.send(
+        new ListObjectsV2Command({
+          Bucket: config.s3.bucket,
+          Prefix: prefix,
+          ContinuationToken: continuationToken,
+        })
+      );
+      const objects = (listed.Contents || []).map((obj) => ({ Key: obj.Key }));
+      if (objects.length > 0) {
+        await s3Client.send(
+          new DeleteObjectsCommand({
+            Bucket: config.s3.bucket,
+            Delete: { Objects: objects },
+          })
+        );
+      }
+      continuationToken = listed.IsTruncated ? listed.NextContinuationToken : undefined;
+    } while (continuationToken);
+  } else {
+    const appDir = getSafeAppDir(safeAppId);
+    await rm(appDir, { recursive: true, force: true }).catch(() => {});
   }
 }

@@ -83,6 +83,7 @@ import { useRoute } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import ThemeToggle from "../components/ThemeToggle.vue";
 import { listApps, getAppDevices, deleteAppDevice } from "../api/appHub.js";
+import { formatDateTime } from "../utils/time.js";
 
 const route = useRoute();
 const appId = route.params.appId;
@@ -146,15 +147,6 @@ async function handleDeleteDevice(deviceId) {
   } finally {
     loadingDevices.value = false;
   }
-}
-
-function formatDateTime(dateStr) {
-  if (!dateStr) return "";
-  const d = new Date(dateStr + "Z");
-  if (isNaN(d.getTime())) return dateStr;
-  
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 </script>
 

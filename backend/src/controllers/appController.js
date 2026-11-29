@@ -1,6 +1,7 @@
 import { createReadStream, createWriteStream } from "node:fs";
 import { stat, mkdir, rm } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
+import { timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import { config } from "../config.js";
 import {
@@ -19,6 +20,7 @@ import {
 import { getVersionForClient, getPatchMatrix, updateVersionConfig } from "../services/versionService.js";
 import { getDownloadUrl, getFileMeta, saveFile } from "../services/storageProvider.js";
 import { sendWebhookNotification } from "../services/notificationService.js";
+import { checkBsdiffAvailable } from "../services/patchService.js";
 import {
   getSafeAppDir,
   getSafeFilePath,
@@ -52,8 +54,21 @@ async function requireApp(appId, reply) {
 
 function validateClientToken(app, request) {
   if (!app.isPrivate) return true;
-  const token = request.headers["x-client-token"] || request.query.token;
-  return token && token === app.clientToken;
+  const rawToken = request.headers["x-client-token"] || request.query.token;
+  const token = Array.isArray(rawToken) ? rawToken[0] : String(rawToken || "");
+  const expected = String(app.clientToken || "");
+  if (!token || !expected) return false;
+  const bufA = Buffer.from(token, "utf8");
+  const bufB = Buffer.from(expected, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function appendClientToken(url, app) {
+  if (!url || !app?.isPrivate || !app?.clientToken) return url;
+  if (/[?&]token=/.test(url)) return url;
+  const tokenQuery = `token=${encodeURIComponent(app.clientToken)}`;
+  return url.includes("?") ? `${url}&${tokenQuery}` : `${url}?${tokenQuery}`;
 }
 
 // ─── Public ──────────────────────────────────────────────────────────────────
@@ -89,17 +104,11 @@ export async function clientVersionController(request, reply) {
 
   const versionData = await getVersionForClient(appId, { currentVersionCode, policy, channel, deviceId });
   if (versionData && app.isPrivate && app.clientToken) {
-    const tokenQuery = `token=${encodeURIComponent(app.clientToken)}`;
-    const appendToken = (url) => {
-      if (!url) return url;
-      if (url.includes("token=")) return url;
-      return url.includes("?") ? `${url}&${tokenQuery}` : `${url}?${tokenQuery}`;
-    };
-    if (versionData.downloadUrl) versionData.downloadUrl = appendToken(versionData.downloadUrl);
-    if (versionData.patchUrl) versionData.patchUrl = appendToken(versionData.patchUrl);
-    if (versionData.fallbackUrl) versionData.fallbackUrl = appendToken(versionData.fallbackUrl);
-    if (versionData.apkUrl) versionData.apkUrl = appendToken(versionData.apkUrl);
-    if (versionData.fallbackApkUrl) versionData.fallbackApkUrl = appendToken(versionData.fallbackApkUrl);
+    if (versionData.downloadUrl) versionData.downloadUrl = appendClientToken(versionData.downloadUrl, app);
+    if (versionData.patchUrl) versionData.patchUrl = appendClientToken(versionData.patchUrl, app);
+    if (versionData.fallbackUrl) versionData.fallbackUrl = appendClientToken(versionData.fallbackUrl, app);
+    if (versionData.apkUrl) versionData.apkUrl = appendClientToken(versionData.apkUrl, app);
+    if (versionData.fallbackApkUrl) versionData.fallbackApkUrl = appendClientToken(versionData.fallbackApkUrl, app);
   }
 
   return ok(reply, versionData);
@@ -129,6 +138,7 @@ export async function getShareInfoController(request, reply) {
 
   const tokenParam = app.isPrivate && app.clientToken ? `?token=${encodeURIComponent(app.clientToken)}` : "";
   const iosPlistUrl = app.platform === "ios" ? `/api/apps/${appId}/install.plist${tokenParam}` : null;
+  const rawDownloadUrl = versionData ? (versionData.downloadUrl || versionData.fallbackUrl || "") : "";
 
   return ok(reply, {
     appId: app.appId,
@@ -144,10 +154,33 @@ export async function getShareInfoController(request, reply) {
       sha256: versionData.sha256 || versionData.targetApkSha256 || "",
       publishedAt: versionData.publishedAt,
       releaseNotes: versionData.releaseNotes || [],
-      downloadUrl: (versionData.downloadUrl || versionData.fallbackUrl || "") + (tokenParam && !versionData.downloadUrl?.includes("token=") ? (versionData.downloadUrl?.includes("?") ? `&token=${encodeURIComponent(app.clientToken)}` : tokenParam) : ""),
+      downloadUrl: appendClientToken(rawDownloadUrl, app),
       iosPlistUrl,
     } : null,
   });
+}
+
+function parseByteRange(rangeHeader, totalSize) {
+  if (!rangeHeader || typeof rangeHeader !== "string") return null;
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+  if (!match) return { invalid: true };
+  const [, startStr, endStr] = match;
+  if (startStr === "" && endStr === "") return { invalid: true };
+
+  if (startStr === "") {
+    // Suffix range: bytes=-N
+    const suffixLen = Number(endStr);
+    if (!Number.isInteger(suffixLen) || suffixLen <= 0 || totalSize <= 0) return { invalid: true };
+    const start = Math.max(0, totalSize - suffixLen);
+    return { start, end: totalSize - 1 };
+  }
+
+  const start = Number(startStr);
+  const end = endStr !== "" ? Number(endStr) : totalSize - 1;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= totalSize || end >= totalSize || start > end) {
+    return { invalid: true };
+  }
+  return { start, end };
 }
 
 async function serveFileWithRange(request, reply, appId, subDir, filename, recordStatFn) {
@@ -165,15 +198,34 @@ async function serveFileWithRange(request, reply, appId, subDir, filename, recor
   } catch (err) {
     return reply.code(400).send({ code: 400, message: err.message });
   }
+
+  const meta = await getFileMeta(app.appId, safeSubDir, safeFilename);
+  if (!meta.exists) return reply.code(404).send({ code: 404, message: "文件不存在" });
+
   const range = request.headers.range;
-  const isFirstChunk = !range || range.startsWith("bytes=0-") || range === "bytes=0";
-  
+  const parsedRange = range ? parseByteRange(range, meta.size) : null;
+  if (parsedRange?.invalid) {
+    return reply.code(416).header("Content-Range", `bytes */${meta.size}`).send();
+  }
+
+  const isFirstChunk = !parsedRange || parsedRange.start === 0;
   if (isFirstChunk && request.method === "GET") {
     try { recordStatFn(app.appId, safeFilename); } catch {}
   }
+
   if (config.storageType === "s3") {
     const url = await getDownloadUrl(app.appId, safeSubDir, safeFilename, app.isPrivate);
     return reply.redirect(302, url);
+  }
+
+  reply.header("Accept-Ranges", "bytes");
+  reply.header("Content-Disposition", `attachment; filename="${safeFilename}"`);
+  reply.header("X-Content-Type-Options", "nosniff");
+  reply.header("Cache-Control", "public, max-age=2592000, immutable");
+  if (safeFilename.toLowerCase().endsWith(".apk")) {
+    reply.header("Content-Type", "application/vnd.android.package-archive");
+  } else {
+    reply.header("Content-Type", "application/octet-stream");
   }
 
   if (config.enableNginxAccel) {
@@ -182,29 +234,11 @@ async function serveFileWithRange(request, reply, appId, subDir, filename, recor
       .send();
   }
 
-  const { exists, size, path: filePath } = await getFileMeta(app.appId, safeSubDir, safeFilename);
-  if (!exists) return reply.code(404).send({ code: 404, message: "文件不存在" });
+  const safeFilePath = assertSafeLocalPath(meta.path);
+  const size = meta.size;
 
-  const safeFilePath = assertSafeLocalPath(filePath);
-
-  reply.header("Accept-Ranges", "bytes");
-  reply.header("Content-Disposition", `attachment; filename="${safeFilename}"`);
-  reply.header("X-Content-Type-Options", "nosniff");
-  reply.header("Cache-Control", "public, max-age=2592000, immutable");
-  
-  if (safeFilename.toLowerCase().endsWith(".apk")) {
-    reply.header("Content-Type", "application/vnd.android.package-archive");
-  } else {
-    reply.header("Content-Type", "application/octet-stream");
-  }
-
-  if (range) {
-    const parts = range.replace(/bytes=/, "").split("-");
-    const start = parseInt(parts[0], 10);
-    const end = parts[1] ? parseInt(parts[1], 10) : size - 1;
-    if (start >= size || end >= size) {
-      return reply.code(416).header("Content-Range", `bytes */${size}`).send();
-    }
+  if (parsedRange) {
+    const { start, end } = parsedRange;
     reply
       .code(206)
       .header("Content-Range", `bytes ${start}-${end}/${size}`)
@@ -226,6 +260,10 @@ export async function electronUpdateController(request, reply) {
   const app = await requireApp(appId, reply);
   if (!app) return;
 
+  if (!validateClientToken(app, request)) {
+    return reply.code(403).send({ code: 403, message: "无权访问此私有 App" });
+  }
+
   const channel = request.query.channel || "stable";
   const result = await getVersionForClient(appId, { currentVersionCode: currentVersion, policy: "fallback_full", channel });
   
@@ -234,7 +272,7 @@ export async function electronUpdateController(request, reply) {
   }
 
   // Construct absolute URL safely (prevent double baseUrl if result.downloadUrl already resolved)
-  const downloadUrl = ensureAbsoluteUrl(result.downloadUrl, request);
+  const downloadUrl = appendClientToken(ensureAbsoluteUrl(result.downloadUrl, request), app);
 
   return reply.send({
     name: result.versionName || result.versionCode,
@@ -266,12 +304,17 @@ export async function iosManifestController(request, reply) {
   const app = await requireApp(appId, reply);
   if (!app) return;
 
-  const result = await getVersionForClient(appId, { policy: "fallback_full" });
+  if (!validateClientToken(app, request)) {
+    return reply.code(403).send({ code: 403, message: "无权访问此私有 App" });
+  }
+
+  const channel = request.query.channel || "stable";
+  const result = await getVersionForClient(appId, { policy: "fallback_full", channel });
   if (!result || !result.downloadUrl) {
     return reply.code(404).send("No iOS version available");
   }
 
-  const downloadUrl = ensureAbsoluteUrl(result.downloadUrl, request);
+  const downloadUrl = appendClientToken(ensureAbsoluteUrl(result.downloadUrl, request), app);
   const bundleId = escapeXml(app.bundleId || app.bundleIdentifier || appId);
   const bundleVersion = escapeXml(result.versionName || result.versionCode);
   const title = escapeXml(app.name);
@@ -328,14 +371,18 @@ export async function createAppController(request, reply) {
 
 export async function updateAppController(request, reply) {
   const { appId } = request.params;
-  const updated = updateAppConfig(appId, request.body || {});
+  const app = await requireApp(appId, reply);
+  if (!app) return;
+  const updated = updateAppConfig(app.appId, request.body || {});
   return ok(reply, updated, "App 配置已更新");
 }
 
 export async function deleteAppController(request, reply) {
   const { appId } = request.params;
-  removeApp(appId);
-  return ok(reply, null, `App "${appId}" 已删除`);
+  const app = await requireApp(appId, reply);
+  if (!app) return;
+  await removeApp(app.appId);
+  return ok(reply, null, `App "${app.appId}" 已删除`);
 }
 
 export async function syncReleaseController(request, reply) {
@@ -429,6 +476,7 @@ export async function createVersionController(request, reply) {
     try {
       for await (const part of parts) {
         if (part.type === "file") {
+          if (tempFilePath) await rm(tempFilePath, { force: true }).catch(() => {});
           originalFilename = sanitizeFilename(part.filename);
           const uploadDir = getSafeFilePath(app.appId, "uploads");
           await mkdir(uploadDir, { recursive: true });
@@ -513,11 +561,24 @@ export async function testWebhookController(request, reply) {
   const { appId } = request.params;
   const app = await requireApp(appId, reply);
   if (!app) return;
-  await sendWebhookNotification(appId, "test", {});
-  return ok(reply, null, "测试 Webhook 消息已发送");
+  const { webhookUrl, webhookType } = request.body || {};
+  try {
+    await sendWebhookNotification(appId, "test", {}, {
+      throwOnError: true,
+      overrideUrl: webhookUrl,
+      overrideType: webhookType,
+    });
+    return ok(reply, null, "测试 Webhook 消息已发送");
+  } catch (err) {
+    return reply.code(400).send({ code: 400, message: err.message || "Webhook 测试发送失败" });
+  }
 }
 
-export async function getGlobalStatsController(_request, reply) { return ok(reply, getGlobalStats()); }
+export async function getGlobalStatsController(_request, reply) {
+  const stats = getGlobalStats();
+  const bsdiffAvailable = await checkBsdiffAvailable();
+  return ok(reply, { ...stats, bsdiffAvailable });
+}
 export async function getAppStatsController(request, reply) {
   const { appId } = request.params;
   const app = await requireApp(appId, reply);

@@ -23,10 +23,11 @@ async function runWithConcurrency(items, limit, fn) {
   const results = [];
   const executing = new Set();
   for (const item of items) {
-    const p = Promise.resolve().then(() => fn(item)).then((res) => {
-      executing.delete(p);
-      return res;
-    });
+    const p = Promise.resolve()
+      .then(() => fn(item))
+      .finally(() => {
+        executing.delete(p);
+      });
     results.push(p);
     executing.add(p);
     if (executing.size >= limit) {

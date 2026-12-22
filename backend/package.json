@@ -22,7 +22,7 @@
     "p-queue": "^9.3.3"
   },
   "devDependencies": {
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.12"
   },
   "overrides": {
     "esbuild": "^0.25.0",
